@@ -1,0 +1,1016 @@
+openapi: 3.0.3
+info:
+  title: SAP Built-in Support — Anonymous Knowledge API
+  version: "0.2.0"
+  description: |
+    ## What is this?
+
+    Inside SAP CPQ, there's a help panel called **Built-in Support**
+    (open it from `?` → "Built-in Support"). When you type a question in
+    that panel, it searches SAP's public documentation **and** asks an AI
+    to write you a custom answer with citations.
+
+    This OpenAPI document describes the **HTTP endpoints behind that panel**.
+    With them you can do the same searches — and get the same AI answers —
+    from your own scripts, IDE extensions, MCP servers, etc.
+
+    ## What you can do
+
+    - ✅ Search SAP's public knowledge base (Help Portal, Knowledge Base
+         Articles, SAP Community, videos)
+    - ✅ Get an AI-generated markdown answer with clickable citations
+    - ✅ Do all of the above **without logging in to SAP** — the API runs
+         anonymously
+    - ✅ Re-use the same flow for other SAP products (S/4HANA, Commerce
+         Cloud, etc.) by swapping a few "context" fields
+
+    ## What you CAN'T do
+
+    - ❌ Search your tenant's data — the API only sees public SAP docs
+    - ❌ Have a back-and-forth conversation — each call is one-shot, no
+         chat memory
+    - ❌ Upgrade to a paid index tier — the bearer token is hard-coded to
+         `Anonymous`
+
+    ## Quick start — the 4 calls
+
+    To ask one question, you make **4 HTTP calls in this order**:
+
+    ```text
+    ┌──────────────────────────────────────────────────────────────────────┐
+    │ 1. GET  bis/public/api/token?category=refresh                        │
+    │        → session JWT (lives ~1 hour)                                 │
+    │                                                                      │
+    │ 2. GET  bis/public/api/v2/coveoSearchToken                           │
+    │        ← send the JWT from step 1 in `x-dsx-secured-session`         │
+    │        → Coveo bearer token (lives ~24 hours)                        │
+    │                                                                      │
+    │ 3. POST <coveo>/rest/search/v2                                       │
+    │        ← Authorization: Bearer <token from step 2>                   │
+    │        ← body: { q: "your question", searchHub: "Built-In-Support" } │
+    │        → ranked source docs + a "gqa_id" (answer UUID)               │
+    │                                                                      │
+    │ 4. GET  <coveo>/.../machinelearning/streaming/<gqa_id>               │
+    │        ← Authorization: Bearer <same token>                          │
+    │        → Server-Sent Events stream with the AI markdown answer       │
+    └──────────────────────────────────────────────────────────────────────┘
+
+    Where:
+      bis    = https://main.live.built-in-support.cloud.sap
+      coveo  = https://sapamericaproductiontyfzmfz0.org.coveo.com
+    ```
+
+    Steps 1+2 are **one-time auth bootstrap**. Cache the bearer from step 2
+    and re-use it for as many step-3/4 pairs as you like, until it expires.
+
+    ## Full worked example (curl)
+
+    ```bash
+    # 1. Get session JWT
+    SESSION=$(curl -s 'https://main.live.built-in-support.cloud.sap/public/api/token?category=refresh' | jq -r .token)
+
+    # 2. Exchange for Coveo bearer
+    BEARER=$(curl -s 'https://main.live.built-in-support.cloud.sap/public/api/v2/coveoSearchToken' \
+      -H "x-dsx-secured-session: $SESSION" | jq -r .coveoSearchToken)
+
+    # 3. Search + get answer UUID
+    GQA_ID=$(curl -s 'https://sapamericaproductiontyfzmfz0.org.coveo.com/rest/search/v2' \
+      -H "Authorization: Bearer $BEARER" \
+      -H 'Content-Type: application/json' \
+      -d '{
+        "q": "how to configure approval workflow",
+        "searchHub": "Built-In-Support",
+        "pipelineRuleParameters": {
+          "mlGenerativeQuestionAnswering": {
+            "responseFormat": { "contentFormat": ["text/markdown"] }
+          }
+        }
+      }' | jq -r .extendedResults.generativeQuestionAnsweringId)
+
+    # 4. Stream the AI answer
+    curl -N "https://sapamericaproductiontyfzmfz0.org.coveo.com/rest/organizations/sapamericaproductiontyfzmfz0/machinelearning/streaming/$GQA_ID" \
+      -H "Authorization: Bearer $BEARER"
+    ```
+
+    ## Glossary (the jargon, decoded)
+
+    | Term | Plain English |
+    | ---- | ------------- |
+    | **BiS** | "Built-in Support". SAP's name for this in-product help panel. |
+    | **Coveo** | A third-party search vendor. SAP rents Coveo's search engine to power BiS. |
+    | **Bearer token** | An auth string you put in the HTTP header `Authorization: Bearer <token>`. Coveo uses it to identify your search session. |
+    | **JWT** | "JSON Web Token". A specific format of auth token (three base64 segments separated by dots). Both tokens in this API are JWTs. |
+    | **SSE (Server-Sent Events)** | A way for the server to push data to you over a single open HTTP connection. Step 4 uses SSE to drip the AI answer to you chunk by chunk. |
+    | **Pipeline** (Coveo term) | A bundle of search rules. The "BiS Pipeline" knows about SAP docs and triggers the AI answer generation. |
+    | **searchHub** (Coveo term) | The "which UI is asking?" tag. **You MUST set it to `"Built-In-Support"`** or the BiS pipeline doesn't activate and you get zero results. |
+    | **gqa_id** | Short for `generativeQuestionAnsweringId`. A UUID returned by step 3 that you pass to step 4 to fetch the AI's written answer. |
+    | **PPMS ID** | SAP's internal "product catalog" ID. For SAP CPQ it's `73555000100800001601`. Used as a scoping hint. |
+    | **ACH** | "Application Component Hierarchy". SAP's internal code for a product area. CPQ = `CEC-SAL-CPQ` (Customer Experience Cloud → Sales → CPQ). |
+    | **LLM** | "Large Language Model". The AI that writes the answer. |
+    | **Anonymous tier** | Coveo's permission level that only sees public docs (no SAP-internal stuff). This API is hard-locked to this tier. |
+
+    ## "Anonymous? really?" — yes, really
+
+    None of these endpoints check user credentials. The auth tokens that
+    get exchanged are just **session anchors** — they don't represent a
+    specific person. The data you get back is the same data anyone can
+    read on `help.sap.com` or browse on the SAP Community.
+
+    So:
+    - No SAP CPQ login is required
+    - The "tenant" headers (your CPQ instance URL, tenant ID) are
+      informational only — Coveo uses them for analytics and relevance
+      tuning, not for access control
+    - You only ever see public docs
+
+    If you need to access *authenticated* tenant data, **this is not the
+    right API** — look at the regular SAP CPQ REST APIs instead.
+
+    ## Reliability notes
+
+    Everything marked "required" or "optional" in this document was
+    **verified empirically** by hitting the live API with parameter
+    variations (see `endpoint_tests.py`, run 2026-05-17). For a fast PASS/FAIL
+    health check, run `regression_check.py` — it pings all 4 endpoints in
+    ~7 seconds and exits 0 if everything still works.
+
+servers:
+  - url: https://main.live.built-in-support.cloud.sap
+    description: BiS shell (anonymous session + Coveo bearer issuance)
+  - url: https://sapamericaproductiontyfzmfz0.org.coveo.com
+    description: Coveo organization (search + generative answer)
+
+tags:
+  - name: auth
+    description: Anonymous session bootstrap and Coveo bearer issuance.
+  - name: search
+    description: Coveo search and generative question-answering.
+
+security: []  # most endpoints are unauthenticated or use ad-hoc bearer; declared per-operation
+
+# ---------------------------------------------------------------------------
+paths:
+  /public/api/token:
+    servers:
+      - url: https://main.live.built-in-support.cloud.sap
+    get:
+      tags: [auth]
+      summary: Step 1 — Get an anonymous session JWT
+      description: |
+        **This is the first call you make.** Think of it as a "ticket to the
+        building" — it doesn't do anything useful by itself, but you need it
+        to get the actual key (the Coveo bearer in step 2).
+
+        - No request body, no parameters, no auth needed
+        - The token comes back in the `token` field of the response
+        - The token is a JWT and lives for about **1 hour**
+        - Cache it — you don't need to fetch a new one for every search
+
+        ### What can go wrong?
+        Almost nothing. The only failure case I found in testing: if you use
+        `POST` instead of `GET`, you get `403 RBAC: access denied`. Use GET.
+      parameters:
+        - name: category
+          in: query
+          required: false
+          schema:
+            type: string
+            example: refresh
+          description: |
+            Optional. The official SAP panel sends `refresh`, but any value
+            (or no value at all) returns the same token. Treat as cosmetic.
+      responses:
+        "200":
+          description: A new session JWT.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SessionTokenResponse"
+              examples:
+                typical:
+                  summary: Typical response — token truncated for readability
+                  value:
+                    token: "eyJraWQiOiJWd1FvLUxOdzYycm9jTG9iNVFCcldNVGNxa0ZEd0ItNi1iTzBtVDg4akJVIiwiYWxnIjoiUlMyNTYiLCJ0eXAiOiJqd3QifQ.eyJleHAiOjE3NzgyNzgyNTAsImlhdCI6MTc3ODI3NDY1MCwiaXNzIjoiaHR0cHM6Ly90b29scy5saXZlLmJ1aWx0LWluLXN1cHBvcnQuY2xvdWQuc2FwL2p3dC9zZWN1cmVkU2Vzc2lvbiIsInByb2ZpbGUiOiJhbm9ueW1vdXMifQ.<signature>"
+        "403":
+          description: "Returned for non-GET methods (`RBAC: access denied`)"
+      x-codeSamples:
+        - lang: curl
+          label: curl
+          source: |
+            curl 'https://main.live.built-in-support.cloud.sap/public/api/token?category=refresh'
+        - lang: Python
+          label: Python (stdlib)
+          source: |
+            import json, urllib.request
+            url = "https://main.live.built-in-support.cloud.sap/public/api/token?category=refresh"
+            with urllib.request.urlopen(url) as r:
+                session_jwt = json.loads(r.read())["token"]
+            print(session_jwt[:60], "...")
+
+  /public/api/v2/coveoSearchToken:
+    servers:
+      - url: https://main.live.built-in-support.cloud.sap
+    get:
+      tags: [auth]
+      summary: Step 2 — Exchange the session JWT for a Coveo bearer
+      description: |
+        **This is your second call.** You hand in the session JWT from step 1
+        and get back the actual key — a Coveo bearer token. That bearer is
+        what authenticates every subsequent search and AI-answer call.
+
+        - Send the session JWT in the header `x-dsx-secured-session`
+        - The Coveo bearer token comes back in the `coveoSearchToken` field
+        - It lives for about **24 hours** — cache it aggressively
+        - The response also contains `clientId`, `sessionId`, `hashedUsername`
+          — those are just analytics identifiers; you generally don't need them
+
+        ### A surprising quirk
+        Even if you **omit** `x-dsx-secured-session` entirely, this endpoint
+        still returns a valid Coveo bearer. The check is only triggered if
+        you send a *malformed* JWT — then you get `401`. Best practice:
+        always send a real session JWT, in case SAP tightens this later.
+
+        ### The `x-dsx-*` headers
+        The official panel sends a bunch of `x-dsx-*` headers describing the
+        SAP tenant (tenant URL, app name, ACH component, etc.). **All of
+        them are optional** — the returned bearer is the same `Anonymous`-tier
+        token regardless of what you claim. They only affect analytics and
+        downstream relevance tuning.
+      security:
+        - SessionJWT: []
+      parameters:
+        - $ref: "#/components/parameters/DsxSecuredSession"
+        - $ref: "#/components/parameters/DsxSystemRole"
+        - $ref: "#/components/parameters/DsxSystemIdentifier"
+        - $ref: "#/components/parameters/DsxAppName"
+        - $ref: "#/components/parameters/DsxAchComponent"
+        - $ref: "#/components/parameters/DsxProductSupportAch"
+        - $ref: "#/components/parameters/DsxParentHost"
+        - $ref: "#/components/parameters/RequestId"
+      responses:
+        "200":
+          description: A Coveo bearer token plus analytics identifiers.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CoveoTokenResponse"
+              examples:
+                typical:
+                  summary: Typical response — token truncated for readability
+                  value:
+                    coveoSearchToken: "eyJhbGciOiJIUzI1NiJ9.eyJmaWx0ZXIiOiJAbWhfcGVybWlzc2lvbnM9XCJBbm9ueW1vdXNcIiIsInY4Ijp0cnVlLCJ0b2tlbklkIjoidmNja3dleXpreWZ3cGZ2M3p3ZG90c2thN3EiLCJvcmdhbml6YXRpb24iOiJzYXBhbWVyaWNhcHJvZHVjdGlvbnR5ZnptZnowIiwicm9sZXMiOlsicXVlcnlFeGVjdXRvciJdfQ.<signature>"
+                    hashedUsername: "badbb782bafe60812334b56061a63378316691725575cc0453922c3eaaf6a1ba"
+                    clientId: "badbb782-bafe-6081-2334-b56061a63378"
+                    sessionId: "cf62a928e626275fe2d62b98d68aea7ec24860e0aaaf3e2af4de08b87f3acbf1"
+        "401":
+          description: |
+            Only returned when a **malformed** JWT is sent in
+            `x-dsx-secured-session`. Omitting the header altogether still
+            returns 200.
+      x-codeSamples:
+        - lang: curl
+          label: curl
+          source: |
+            curl 'https://main.live.built-in-support.cloud.sap/public/api/v2/coveoSearchToken' \
+              -H "x-dsx-secured-session: $SESSION_JWT"
+        - lang: Python
+          label: Python (stdlib)
+          source: |
+            import json, urllib.request
+            req = urllib.request.Request(
+                "https://main.live.built-in-support.cloud.sap/public/api/v2/coveoSearchToken",
+                headers={"x-dsx-secured-session": session_jwt},
+            )
+            with urllib.request.urlopen(req) as r:
+                bearer = json.loads(r.read())["coveoSearchToken"]
+            print(bearer[:60], "...")
+
+  /rest/search/v2:
+    servers:
+      - url: https://sapamericaproductiontyfzmfz0.org.coveo.com
+    post:
+      tags: [search]
+      summary: Step 3 — Search the knowledge base (and get an answer UUID)
+      description: |
+        **This is where the real work happens.** You POST your question, and
+        Coveo gives you back:
+
+        1. A ranked list of source documents (always)
+        2. A `generativeQuestionAnsweringId` UUID (sometimes) — pass it to
+           step 4 to get the AI to write you a complete answer
+
+        ### The 3 things you MUST send
+        | Where | What | Why |
+        | ----- | ---- | --- |
+        | header | `Authorization: Bearer <token from step 2>` | Auth. Without it: 401. |
+        | body   | `q: "your question"` | The question itself. |
+        | body   | `searchHub: "Built-In-Support"` | Tells Coveo to use the SAP BiS search rules. **If you forget this, you get 0 results** because Coveo falls back to its empty default pipeline. |
+
+        Everything else is optional. The example bodies below show the
+        progression: a minimal example that works, and a "recommended" example
+        that gives you full control over scoping and answer formatting.
+
+        ### What about all the other fields?
+        | Field | Required? | If you skip it… |
+        | ----- | --------- | ---------------- |
+        | `context` | recommended | Dropping it broadens results dramatically (115k matches instead of ~300). Always send it for predictable scoping. |
+        | `pipelineRuleParameters.mlGenerativeQuestionAnswering` | recommended | You'll still get a `gqa_id`, but the AI answer will be plain text (no `## headers`, no markdown). Send it with `contentFormat: ["text/markdown"]` if you want pretty output. |
+        | `numberOfResults` | no (default 10) | Standard pagination size. Caps at total hit count. |
+        | `firstResult` | no (default 0) | Pagination offset. |
+        | `mlParameters` | no | ML personalization filters. |
+        | `fieldsToInclude` | no | Lets you project specific document fields onto results. Defaults are fine. |
+        | `locale`, `tab`, `referrer`, `timezone`, `debug`, `enableQuerySyntax`, `sortCriteria`, `facets`, `actionsHistory` | no | Pure metadata / personalization. |
+
+        ### About `?organizationId`
+        You don't actually need it. The Coveo bearer token encodes which
+        organization you're querying. Calls with no `organizationId`, or with
+        a totally wrong one, succeed identically. It's just convention.
+
+        ### Three things can happen with `gqa_id`
+        Depending on your question, you'll see one of these:
+
+        | Question shape | `gqa_id` returned? | What happens in step 4 |
+        | --------------- | ------------------ | ---------------------- |
+        | Clear, specific, in-scope (e.g. *"how to configure approval workflow"*) | yes | Full markdown answer with citations |
+        | Off-topic (e.g. *"how to bake bread"*) | yes | Stream opens, closes immediately with `answerGenerated: false` |
+        | Vague (e.g. just *"calculations"*) | **no** | Just source docs in the response — no streaming step possible |
+
+        So always check `response.extendedResults.generativeQuestionAnsweringId`
+        before trying step 4.
+      security:
+        - CoveoBearer: []
+      parameters:
+        - name: organizationId
+          in: query
+          required: false
+          schema:
+            type: string
+            example: sapamericaproductiontyfzmfz0
+          description: |
+            Optional. The organization is already encoded in your bearer
+            token, so the value here is ignored. Convention is to include it
+            anyway.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/SearchRequest"
+            examples:
+              minimal:
+                summary: "Minimal: just the 2 required fields"
+                description: |
+                  The smallest body that still returns useful results and an
+                  AI-answer UUID. Good for quick experiments — but for real
+                  use, add the `context` and `pipelineRuleParameters` blocks
+                  (see the "recommended" example below).
+                value:
+                  q: "how to configure approval workflow"
+                  searchHub: "Built-In-Support"
+              recommended:
+                summary: "Recommended: full scoping + markdown formatting"
+                description: |
+                  What we actually use in production. Adds `context` for
+                  predictable result scoping and asks for markdown output.
+                value:
+                  q: "how to configure approval workflow"
+                  searchHub: "Built-In-Support"
+                  numberOfResults: 10
+                  context:
+                    productName: "2605"
+                    bisProductName: "2605"
+                    appName: "CPQ"
+                    achComponent: "CEC-SAL-CPQ"
+                    language: "en"
+                    leadingPpmsid: "73555000100800001601"
+                    PPMSIDs: ["73555000100800001601"]
+                    userType: "anonymous"
+                    userRole: "Anonymous"
+                  pipelineRuleParameters:
+                    mlGenerativeQuestionAnswering:
+                      responseFormat:
+                        contentFormat: ["text/markdown"]
+                      citationsFieldToInclude: ["mh_product", "documenttype", "mh_alt_url"]
+              search_only:
+                summary: "Search only — skip the AI answer entirely"
+                description: |
+                  If you only need source documents (no AI synthesis), drop
+                  the `pipelineRuleParameters` block. You'll get back a
+                  `gqa_id` but you don't have to use it. Saves ~5s.
+                value:
+                  q: "approval workflow"
+                  searchHub: "Built-In-Support"
+                  numberOfResults: 20
+              other_product:
+                summary: "Same call, but for a different SAP product"
+                description: |
+                  To search S/4HANA or Commerce Cloud instead of CPQ, swap
+                  the product PPMS ID and ACH component. The example here is
+                  hypothetical — verify the IDs against SAP's product catalog.
+                value:
+                  q: "how to configure approval workflow"
+                  searchHub: "Built-In-Support"
+                  context:
+                    productName: "2305"
+                    bisProductName: "2305"
+                    appName: "S4HANA"
+                    achComponent: "CA-GTF-WCM"
+                    language: "en"
+                    leadingPpmsid: "73554900100900003484"
+                    PPMSIDs: ["73554900100900003484"]
+                    userType: "anonymous"
+                    userRole: "Anonymous"
+      responses:
+        "200":
+          description: |
+            Always returns 200 (even for empty queries). Inspect
+            `extendedResults.generativeQuestionAnsweringId` to see if an AI
+            answer is available.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SearchResponse"
+              examples:
+                happy_path:
+                  summary: "Happy path — sources AND an answer UUID"
+                  description: |
+                    Specific in-scope question. Note the `gqa_id` at the
+                    bottom — pass it to step 4 to fetch the AI answer.
+                  value:
+                    totalCount: 5151
+                    duration: 320
+                    searchUid: "a1bb0037-7498-4b5d-b6fa-4ee7b5dae3c6"
+                    pipeline: "BiS Pipeline"
+                    results:
+                      - title: "3608951 - Truncated tooltip text next to \"Approve\" and \"Reject\" action in the workflow"
+                        clickUri: "https://userapps.support.sap.com/sap/support/knowledge/en/3608951"
+                        excerpt: "After configuring workflow with Approval and Reject action..."
+                        percentScore: 93.0
+                        raw: { documenttype: "SAP Public Knowledge Base Article" }
+                      - title: "SAP CPQ Setup and Administration Guide for Quote 2.0"
+                        clickUri: "https://help.sap.com/docs/SAP_CPQ/bf1562733d5247f78f8f0a9c61e5382a/74465a8b82db424b9dbc39d5e39005a9.html"
+                        excerpt: "Access rights for sections and entities are managed in the Setup..."
+                        percentScore: 91.0
+                        raw: { documenttype: "SAP Help" }
+                    extendedResults:
+                      generativeQuestionAnsweringId: "503314f3-0b4e-48fa-8d47-ffe33f5dbe5f"
+                vague_query:
+                  summary: "Vague query — sources only, no AI answer possible"
+                  description: |
+                    Single-keyword or very broad query. Note the missing
+                    `generativeQuestionAnsweringId`.
+                  value:
+                    totalCount: 903
+                    duration: 180
+                    searchUid: "c5c6896d-91db-40d1-9a92-8c646f4e1af3"
+                    pipeline: "BiS Pipeline"
+                    results:
+                      - title: "3585206 - Total calculations are not calculated when VCP item is deleted"
+                        clickUri: "https://userapps.support.sap.com/sap/support/knowledge/en/3585206"
+                        percentScore: 87.0
+                    extendedResults: {}
+                wrong_search_hub:
+                  summary: "What happens if you forget `searchHub`"
+                  description: |
+                    Without `searchHub: \"Built-In-Support\"`, Coveo routes
+                    your query to its empty `default` pipeline. Note the
+                    zero results — a classic newbie footgun.
+                  value:
+                    totalCount: 0
+                    duration: 15
+                    searchUid: "7df0c757-162e-4c5b-a256-0ac754f4fc42"
+                    pipeline: "default"
+                    results: []
+                    extendedResults: {}
+        "401":
+          description: "Missing or invalid `Authorization: Bearer`."
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CoveoError"
+              examples:
+                missing:
+                  summary: No Authorization header at all
+                  value:
+                    statusCode: 401
+                    message: "You must provide credentials to perform this operation"
+                    type: "NoAuthenticationException"
+                invalid:
+                  summary: Bearer present but value is garbage
+                  value:
+                    statusCode: 401
+                    message: "Invalid token"
+                    type: "InvalidTokenException"
+      x-codeSamples:
+        - lang: curl
+          label: curl
+          source: |
+            curl 'https://sapamericaproductiontyfzmfz0.org.coveo.com/rest/search/v2' \
+              -H "Authorization: Bearer $BEARER" \
+              -H 'Content-Type: application/json' \
+              -d '{
+                "q": "how to configure approval workflow",
+                "searchHub": "Built-In-Support",
+                "pipelineRuleParameters": {
+                  "mlGenerativeQuestionAnswering": {
+                    "responseFormat": { "contentFormat": ["text/markdown"] }
+                  }
+                }
+              }'
+        - lang: Python
+          label: Python (stdlib)
+          source: |
+            import json, urllib.request
+            body = {
+                "q": "how to configure approval workflow",
+                "searchHub": "Built-In-Support",
+                "pipelineRuleParameters": {
+                    "mlGenerativeQuestionAnswering": {
+                        "responseFormat": {"contentFormat": ["text/markdown"]}
+                    }
+                },
+            }
+            req = urllib.request.Request(
+                "https://sapamericaproductiontyfzmfz0.org.coveo.com/rest/search/v2",
+                data=json.dumps(body).encode(),
+                headers={"Authorization": f"Bearer {bearer}",
+                         "Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req) as r:
+                resp = json.loads(r.read())
+            gqa_id = (resp.get("extendedResults") or {}).get("generativeQuestionAnsweringId")
+            print("gqa_id:", gqa_id)
+            for hit in resp["results"][:3]:
+                print(f"  {hit['percentScore']:.0f}%  {hit['title']}")
+
+  /rest/organizations/{organizationId}/machinelearning/streaming/{streamId}:
+    servers:
+      - url: https://sapamericaproductiontyfzmfz0.org.coveo.com
+    get:
+      tags: [search]
+      summary: Step 4 — Stream the AI's written answer
+      description: |
+        **This is the LLM call.** You GET this URL with the `gqa_id` you got
+        back from step 3, and the server streams the AI's markdown answer to
+        you chunk by chunk over a Server-Sent Events (SSE) connection.
+
+        Typical total time: **4 to 6 seconds** end-to-end.
+
+        ### How SSE works (1-minute version)
+        SSE is a simple "server pushes events" protocol over a single HTTP
+        connection. Each event looks like:
+
+        ```text
+        event: message
+        data: {"payloadType":"genqa.messageType","payload":"{...}"}
+
+        ```
+
+        (Two newlines mark the end of one event.) You read events one at a
+        time and assemble the answer by concatenating the `textDelta` values
+        from `genqa.messageType` events.
+
+        ### The 4 event types you'll see
+        Events always arrive in this order:
+
+        | Order | `payloadType` | Payload (parsed) | What to do with it |
+        | ----- | ------------- | ---------------- | ------------------ |
+        | 1st (once) | `genqa.headerMessageType` | `{answerStyle, contentFormat}` | Confirms format (e.g. `text/markdown`). |
+        | many | `genqa.messageType` | `{textDelta, padding?}` | **Concatenate `textDelta` to build the answer.** |
+        | 1 (near end) | `genqa.citationsType` | `{citations: [{id, title, clickUri, ...}]}` | List of source URLs the AI used. |
+        | last (once) | `genqa.endOfStreamType` | `{answerGenerated: boolean}` | Done. **If `answerGenerated: false`, the AI declined to answer** — usually because your question is off-topic. |
+
+        ### What can go wrong
+        - **401** — you forgot the `Authorization: Bearer` header
+        - **404 (`QueryStreamNotFoundException`)** — the `streamId` is wrong:
+          either you mistyped it, the UUID is from a different (older?)
+          session, or you never had one in the first place. Re-do step 3 to
+          get a fresh one.
+
+        ### Good to know
+        - **Same `streamId` is replayable** (at least within a few seconds /
+          minutes). Refetching gives the same answer — useful for caching.
+        - **`Origin` / `Referer` headers don't matter** — the only auth check
+          is the Bearer token.
+        - Use a streaming HTTP client (`curl -N`, `requests` with `stream=True`,
+          etc.) — don't try to load the whole response into memory. The
+          underlying flush pattern can sometimes deliver everything in one
+          chunk, but you can't assume that.
+      security:
+        - CoveoBearer: []
+      parameters:
+        - name: organizationId
+          in: path
+          required: true
+          schema:
+            type: string
+            example: sapamericaproductiontyfzmfz0
+          description: |
+            Coveo organization. Must match the one encoded in the bearer.
+            For SAP BiS, this is always `sapamericaproductiontyfzmfz0`.
+        - name: streamId
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+            example: "503314f3-0b4e-48fa-8d47-ffe33f5dbe5f"
+          description: |
+            The `generativeQuestionAnsweringId` from a recent step-3 response
+            (`response.extendedResults.generativeQuestionAnsweringId`).
+      responses:
+        "200":
+          description: SSE stream of `genqa.*` events.
+          content:
+            text/event-stream:
+              schema:
+                $ref: "#/components/schemas/GenQAEventStream"
+              examples:
+                happy_path:
+                  summary: "Happy path — a complete answer streams in"
+                  description: |
+                    Six events: header, 4 text deltas (concatenate them),
+                    1 citations event, end-of-stream with `answerGenerated: true`.
+                  value: |
+                    event: message
+                    data: {"payloadType":"genqa.headerMessageType","payload":"{\"answerStyle\":\"default\",\"contentFormat\":\"text/markdown\"}","finishReason":null}
+
+                    event: message
+                    data: {"payloadType":"genqa.messageType","payload":"{\"textDelta\":\"## Configuring Approval Workflow\\n\\nTo configure an approval workflow, follow these steps:\\n\\n\"}","finishReason":null}
+
+                    event: message
+                    data: {"payloadType":"genqa.messageType","payload":"{\"textDelta\":\"1. **Create Approval Rules:** Select a user group and enter the formula `<*GI(EXCEEDEDISCOUNT)*>`.\\n\"}","finishReason":null}
+
+                    event: message
+                    data: {"payloadType":"genqa.messageType","payload":"{\"textDelta\":\"2. **Set Up Workflow Actions:** Navigate to Setup -> Workflow/Approval -> Workflow actions.\\n\"}","finishReason":null}
+
+                    event: message
+                    data: {"payloadType":"genqa.messageType","payload":"{\"textDelta\":\"3. **Save Changes** and verify.\\n\"}","finishReason":null}
+
+                    event: message
+                    data: {"payloadType":"genqa.citationsType","payload":"{\"citations\":[{\"id\":\"...\",\"title\":\"SAP CPQ Setup and Administration Guide for Quote 2.0\",\"clickUri\":\"https://help.sap.com/docs/SAP_CPQ/...\"}]}","finishReason":null}
+
+                    event: message
+                    data: {"payloadType":"genqa.endOfStreamType","payload":"{\"answerGenerated\":true}","finishReason":"COMPLETED"}
+                off_topic:
+                  summary: "Off-topic — AI declined to answer"
+                  description: |
+                    Question was out of scope (e.g. "how to bake bread"). Only
+                    the header and end-of-stream events arrive; no `textDelta`,
+                    `answerGenerated: false`.
+                  value: |
+                    event: message
+                    data: {"payloadType":"genqa.headerMessageType","payload":"{\"answerStyle\":\"default\",\"contentFormat\":\"text/markdown\"}","finishReason":null}
+
+                    event: message
+                    data: {"payloadType":"genqa.endOfStreamType","payload":"{\"answerGenerated\":false}","finishReason":"COMPLETED"}
+        "401":
+          description: "Missing or invalid `Authorization: Bearer`."
+        "404":
+          description: |
+            `Query stream not found` — the `streamId` is either invalid, from
+            another session, or expired. Re-run step 3 to get a fresh ID.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CoveoError"
+              example:
+                message: "Query stream not found."
+                errorCode: "QueryStreamNotFoundException"
+                requestID: "9e679cbb-7f02-4af1-8d1b-1c2..."
+      x-codeSamples:
+        - lang: curl
+          label: curl
+          source: |
+            # -N disables buffering so SSE events stream as they arrive
+            curl -N "https://sapamericaproductiontyfzmfz0.org.coveo.com/rest/organizations/sapamericaproductiontyfzmfz0/machinelearning/streaming/$GQA_ID" \
+              -H "Authorization: Bearer $BEARER"
+        - lang: Python
+          label: Python (stdlib)
+          source: |
+            import json, urllib.request
+            url = ("https://sapamericaproductiontyfzmfz0.org.coveo.com"
+                   f"/rest/organizations/sapamericaproductiontyfzmfz0"
+                   f"/machinelearning/streaming/{gqa_id}")
+            req = urllib.request.Request(url,
+                headers={"Authorization": f"Bearer {bearer}"})
+
+            answer_chunks = []
+            with urllib.request.urlopen(req) as r:
+                buf = b""
+                while True:
+                    chunk = r.read(4096)
+                    if not chunk:
+                        break
+                    buf += chunk
+                    # SSE events end at "\n\n"
+                    while b"\n\n" in buf:
+                        raw, buf = buf.split(b"\n\n", 1)
+                        for line in raw.decode().splitlines():
+                            if line.startswith("data:"):
+                                msg = json.loads(line[5:].strip())
+                                payload = json.loads(msg.get("payload") or "{}")
+                                if msg.get("payloadType") == "genqa.messageType":
+                                    answer_chunks.append(payload.get("textDelta", ""))
+                                elif msg.get("payloadType") == "genqa.endOfStreamType":
+                                    if not payload.get("answerGenerated"):
+                                        print("AI declined to answer.")
+            print("".join(answer_chunks))
+
+# ---------------------------------------------------------------------------
+components:
+  securitySchemes:
+    SessionJWT:
+      type: apiKey
+      in: header
+      name: x-dsx-secured-session
+      description: |
+        BiS anonymous session JWT from `GET /public/api/token`. Practically
+        optional — endpoint accepts requests without it — but if supplied it
+        must be a well-formed JWT or the request 401s.
+    CoveoBearer:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: |
+        Coveo search-API JWT from `GET /public/api/v2/coveoSearchToken`.
+        Mandatory on every Coveo call.
+
+  parameters:
+    DsxSecuredSession:
+      name: x-dsx-secured-session
+      in: header
+      required: false
+      schema: { type: string, format: jwt }
+      description: |
+        BiS session JWT. *Functionally optional*, but if present must be a
+        well-formed JWT (3 dot-separated base64 segments). The shell always
+        sends this.
+    DsxSystemRole:
+      name: x-dsx-system-role
+      in: header
+      required: false
+      schema: { type: string, example: CPQ }
+      description: Informational tag for analytics. e.g. `CPQ`, `S4HANA`.
+    DsxSystemIdentifier:
+      name: x-dsx-system-identifier
+      in: header
+      required: false
+      schema: { type: string, example: "CPQ|honeywellinc-tst2.cpq.cloud.sap|743870892" }
+      description: Pipe-separated `<role>|<host>|<tenant-id>`. Analytics only.
+    DsxAppName:
+      name: x-dsx-app-name
+      in: header
+      required: false
+      schema: { type: string, example: CPQ }
+      description: SAP app code. Analytics only.
+    DsxAchComponent:
+      name: x-dsx-ach-component
+      in: header
+      required: false
+      schema: { type: string, example: CEC-SAL-CPQ }
+      description: |
+        SAP ACH (Application Component Hierarchy) code that identifies which
+        product area the request is about. Used for routing and analytics.
+    DsxProductSupportAch:
+      name: x-dsx-product-support-ach
+      in: header
+      required: false
+      schema: { type: string, example: CEC-SAL-CPQ }
+      description: Usually identical to `x-dsx-ach-component`.
+    DsxParentHost:
+      name: x-dsx-parent-host
+      in: header
+      required: false
+      schema: { type: string, example: honeywellinc-tst2.cpq.cloud.sap }
+      description: The hosting SAP product tenant. Analytics only.
+    RequestId:
+      name: x-request-id
+      in: header
+      required: false
+      schema: { type: string, format: uuid }
+      description: Caller-generated correlation ID echoed in support logs.
+
+  schemas:
+
+    SessionTokenResponse:
+      type: object
+      required: [token]
+      properties:
+        token:
+          type: string
+          format: jwt
+          description: |
+            Anonymous BiS session JWT. ~1 hour TTL (decode the `exp` claim to
+            see the exact expiry). Used as the `x-dsx-secured-session` header
+            on the subsequent Coveo-token call.
+
+    CoveoTokenResponse:
+      type: object
+      required: [coveoSearchToken, hashedUsername, clientId, sessionId]
+      properties:
+        coveoSearchToken:
+          type: string
+          format: jwt
+          description: |
+            Coveo search-API JWT, ~24 hour TTL. Use as `Authorization: Bearer`
+            on every subsequent Coveo call. Filter claim is fixed at
+            `@mh_permissions="Anonymous"`.
+        hashedUsername:
+          type: string
+          description: SHA-256 hash representing the anonymous user.
+        clientId:
+          type: string
+          format: uuid
+          description: Per-session client identifier used by Coveo analytics.
+        sessionId:
+          type: string
+          description: Per-session opaque identifier.
+
+    SearchRequest:
+      type: object
+      required: [q, searchHub]
+      properties:
+        q:
+          type: string
+          description: |
+            The natural-language search query. **Empty string is accepted**
+            but no `generativeQuestionAnsweringId` is returned.
+          example: "how to configure approval workflow"
+        searchHub:
+          type: string
+          enum: [Built-In-Support]
+          description: |
+            **Required to hit the BiS pipeline.** Any other value (or
+            omission) routes to the empty default pipeline and returns 0
+            results.
+        context:
+          $ref: "#/components/schemas/SearchContext"
+        pipelineRuleParameters:
+          type: object
+          description: Per-call overrides for pipeline rules.
+          properties:
+            mlGenerativeQuestionAnswering:
+              $ref: "#/components/schemas/MlGenerativeQuestionAnswering"
+        mlParameters:
+          type: object
+          description: ML personalization parameters.
+          properties:
+            filters:
+              type: object
+              additionalProperties: { type: string }
+              example:
+                c_context_bisProductName: "2605"
+        fieldsToInclude:
+          type: array
+          items: { type: string }
+          description: Document fields to project onto each result. Defaults applied if omitted.
+          example: ["mh_product", "documenttype", "mh_alt_url", "mh_category"]
+        numberOfResults:
+          type: integer
+          default: 10
+          minimum: 0
+          description: How many ranked results to return. Capped at `totalCount`.
+        firstResult:
+          type: integer
+          default: 0
+          description: Pagination offset.
+        sortCriteria:
+          type: string
+          default: relevancy
+          example: relevancy
+        actionsHistory:
+          type: array
+          description: Recent query history for personalization.
+          items:
+            type: object
+            properties:
+              name: { type: string, example: Query }
+              time: { type: string, example: "\"2026-05-08T21:05:53.833Z\"" }
+              value: { type: string, example: "document generation in cpq" }
+        facets:
+          type: array
+          description: Faceted-search request blocks; cosmetic for AI-answer use.
+          items: { type: object }
+        locale:        { type: string, default: en }
+        tab:           { type: string, default: default }
+        referrer:      { type: string, default: default }
+        timezone:      { type: string, example: UTC }
+        debug:         { type: boolean, default: false }
+        enableQuerySyntax: { type: boolean, default: false }
+
+    SearchContext:
+      type: object
+      description: |
+        Product/tenant scoping context. Strongly affects BiS-pipeline ranking
+        and ML behavior — dropping it broadens results dramatically. Always
+        send the full block in production.
+      properties:
+        productName:      { type: string, example: "2605", description: SAP product version. }
+        bisProductName:   { type: string, example: "2605", description: Same as productName. }
+        appName:          { type: string, example: "CPQ" }
+        achComponent:     { type: string, example: "CEC-SAL-CPQ" }
+        language:         { type: string, example: "en" }
+        leadingPpmsid:    { type: string, example: "73555000100800001601", description: SAP PPMS product ID. CPQ = 73555000100800001601. }
+        PPMSIDs:
+          type: array
+          items: { type: string }
+          example: ["73555000100800001601"]
+        userType:         { type: string, example: "anonymous" }
+        userRole:         { type: string, example: "Anonymous" }
+        journeyId:        { type: string, format: uuid }
+
+    MlGenerativeQuestionAnswering:
+      type: object
+      description: |
+        Customizes the LLM-generated answer. **Not strictly required** — the
+        BiS pipeline emits a `generativeQuestionAnsweringId` even when this
+        block is omitted — but recommended for control over formatting and
+        citation fields.
+      properties:
+        responseFormat:
+          type: object
+          properties:
+            contentFormat:
+              type: array
+              items: { type: string, enum: ["text/markdown", "text/plain"] }
+              example: ["text/markdown"]
+        citationsFieldToInclude:
+          type: array
+          items: { type: string }
+          description: Document fields surfaced on each citation in the SSE stream.
+
+    SearchResponse:
+      type: object
+      properties:
+        totalCount:       { type: integer, description: Total docs matching the query (unfiltered by `numberOfResults`). }
+        totalCountFiltered: { type: integer }
+        duration:         { type: integer, description: Server-side ms. }
+        searchUid:        { type: string, format: uuid }
+        pipeline:
+          type: string
+          description: |
+            Which Coveo pipeline handled the query. `BiS Pipeline` ⇒ the BiS
+            search-hub rules fired. `default` ⇒ no pipeline rules fired
+            (you likely forgot `searchHub`).
+          example: "BiS Pipeline"
+        index:            { type: string }
+        results:
+          type: array
+          items: { $ref: "#/components/schemas/SearchResult" }
+        facets:
+          type: array
+          items: { type: object }
+        extendedResults:
+          type: object
+          properties:
+            generativeQuestionAnsweringId:
+              type: string
+              format: uuid
+              description: |
+                **Present only when the BiS pipeline decides the question may
+                have a generative answer.** Pass to
+                `GET .../machinelearning/streaming/{streamId}` to receive the
+                LLM markdown answer.
+
+    SearchResult:
+      type: object
+      properties:
+        title:         { type: string }
+        uri:           { type: string, format: uri }
+        clickUri:      { type: string, format: uri, description: User-facing URL (prefer over `uri`). }
+        excerpt:       { type: string }
+        percentScore:  { type: number, format: float, description: 0–100 relevance score. }
+        score:         { type: integer }
+        raw:
+          type: object
+          description: Raw document fields (varies by source). e.g. `documenttype`, `mh_product`, `mh_app_component`, `date`.
+
+    GenQAEventStream:
+      type: string
+      description: |
+        `text/event-stream` of JSON-encoded events. Each event is delimited
+        by a blank line. Concatenate `textDelta` values from `genqa.messageType`
+        events in order to assemble the answer. Watch for
+        `genqa.endOfStreamType` with `answerGenerated: false` — that means
+        the model declined (off-topic).
+      example: |
+        event: message
+        data: {"payloadType":"genqa.headerMessageType","payload":"{\"answerStyle\":\"default\",\"contentFormat\":\"text/markdown\"}","finishReason":null,"errorMessage":null,"statusCode":null}
+
+        event: message
+        data: {"payloadType":"genqa.messageType","payload":"{\"textDelta\":\"## Document Generation in SAP CPQ\\n\\n...\"}","finishReason":null}
+
+        event: message
+        data: {"payloadType":"genqa.citationsType","payload":"{\"citations\":[{\"id\":\"...\",\"title\":\"...\",\"clickUri\":\"...\"}]}","finishReason":null}
+
+        event: message
+        data: {"payloadType":"genqa.endOfStreamType","payload":"{\"answerGenerated\":true}","finishReason":"COMPLETED"}
+
+    CoveoError:
+      type: object
+      properties:
+        statusCode: { type: integer }
+        message:    { type: string }
+        type:       { type: string, example: NoAuthenticationException }

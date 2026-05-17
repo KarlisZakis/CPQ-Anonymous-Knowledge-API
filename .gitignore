@@ -1,0 +1,45 @@
+# =========================================================================
+# Sensitive — never commit
+# =========================================================================
+# HAR captures contain live auth tokens, session IDs, and tenant URLs.
+*.har
+
+# Local secrets / env files
+.env
+.env.*
+!.env.example
+
+# =========================================================================
+# Python
+# =========================================================================
+__pycache__/
+*.py[cod]
+*$py.class
+*.pyc
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# =========================================================================
+# Node / VS Code extension
+# =========================================================================
+node_modules/
+vscode-extension/out/
+vscode-extension/.vscode-test/
+*.tsbuildinfo
+
+# Keep the built .vsix in the repo — it's the "package" end users install
+# without needing Node.js. (Rebuild with `npm install && npm run compile &&
+# npx @vscode/vsce package --allow-missing-repository`.)
+
+# =========================================================================
+# IDE / OS junk
+# =========================================================================
+.vscode/
+.idea/
+*.swp
+.DS_Store
+Thumbs.db
+desktop.ini

@@ -1,0 +1,144 @@
+{
+  "name": "sap-cpq-knowledge",
+  "displayName": "SAP CPQ Knowledge (for Copilot)",
+  "description": "Lets GitHub Copilot look up authoritative SAP CPQ information from SAP's Built-in Support knowledge base (Help Portal, KBAs, Community).",
+  "version": "0.1.0",
+  "publisher": "claritygit",
+  "license": "MIT",
+  "engines": {
+    "vscode": "^1.95.0"
+  },
+  "categories": [
+    "Chat",
+    "AI",
+    "Education"
+  ],
+  "keywords": [
+    "sap",
+    "cpq",
+    "copilot",
+    "knowledge-base"
+  ],
+  "main": "./out/extension.js",
+  "activationEvents": [
+    "onChatParticipant:sap-cpq-knowledge.assistant",
+    "onLanguageModelTool:sap_cpq_kb_query",
+    "onLanguageModelTool:sap_cpq_kb_search"
+  ],
+  "contributes": {
+    "chatParticipants": [
+      {
+        "id": "sap-cpq-knowledge.assistant",
+        "name": "sap-cpq",
+        "fullName": "SAP CPQ Knowledge",
+        "description": "Ask about SAP CPQ scripting, configuration, workflows, document generation, etc. — answered from SAP's official knowledge base.",
+        "isSticky": true,
+        "commands": [
+          {
+            "name": "search",
+            "description": "Search SAP CPQ docs without invoking the AI summary (fast)."
+          }
+        ]
+      }
+    ],
+    "languageModelTools": [
+      {
+        "name": "sap_cpq_kb_query",
+        "displayName": "Query SAP CPQ Knowledge Base",
+        "modelDescription": "Look up authoritative SAP CPQ information from SAP's official knowledge base (Help Portal, Knowledge Base Articles, SAP Community). Returns an AI-synthesised markdown answer with citations plus ranked source documents. Use whenever you need real SAP CPQ documentation for: configuration (workflows, approvals, pricing, document generation), scripting (Global Scripts, Custom Actions, IronPython API), concepts (Quote 1.0/2.0, calculations, product types), or troubleshooting (error symptoms, known issues). Each call is single-shot — phrase the question as a complete self-contained sentence. Takes ~5 seconds.",
+        "userDescription": "Ask SAP CPQ's official knowledge base a question and get an AI answer with citations.",
+        "toolReferenceName": "sapCpqKbQuery",
+        "canBeReferencedInPrompt": true,
+        "icon": "$(book)",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "question": {
+              "type": "string",
+              "description": "Full natural-language question, self-contained (e.g. 'how do I write a global script that creates a quote' not 'what about scripts?')."
+            },
+            "maxSources": {
+              "type": "integer",
+              "description": "How many ranked source documents to include (1-20).",
+              "default": 5,
+              "minimum": 1,
+              "maximum": 20
+            }
+          },
+          "required": ["question"]
+        }
+      },
+      {
+        "name": "sap_cpq_kb_search",
+        "displayName": "Search SAP CPQ Knowledge Base",
+        "modelDescription": "Fast search over SAP CPQ docs — returns ranked source documents in ~250ms, with no AI synthesis. Use instead of sap_cpq_kb_query when you only need to discover what docs exist on a topic (e.g. 'list KBAs about tax calculation') and don't need a written answer.",
+        "userDescription": "Quickly search SAP CPQ docs for matching pages without an AI answer.",
+        "toolReferenceName": "sapCpqKbSearch",
+        "canBeReferencedInPrompt": true,
+        "icon": "$(search)",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "query": {
+              "type": "string",
+              "description": "Search terms or natural-language query."
+            },
+            "maxResults": {
+              "type": "integer",
+              "description": "How many ranked docs to return (1-50).",
+              "default": 10,
+              "minimum": 1,
+              "maximum": 50
+            }
+          },
+          "required": ["query"]
+        }
+      }
+    ],
+    "configuration": {
+      "title": "SAP CPQ Knowledge",
+      "properties": {
+        "sapCpqKnowledge.productVersion": {
+          "type": "string",
+          "default": "2605",
+          "description": "SAP CPQ product version used as a scoping hint."
+        },
+        "sapCpqKnowledge.ppmsId": {
+          "type": "string",
+          "default": "73555000100800001601",
+          "description": "SAP PPMS product ID. Default is SAP CPQ. Change to target a different SAP product."
+        },
+        "sapCpqKnowledge.achComponent": {
+          "type": "string",
+          "default": "CEC-SAL-CPQ",
+          "description": "SAP Application Component Hierarchy code. Default is SAP CPQ."
+        },
+        "sapCpqKnowledge.appName": {
+          "type": "string",
+          "default": "CPQ",
+          "description": "SAP app name. Default is CPQ."
+        },
+        "sapCpqKnowledge.tenantHost": {
+          "type": "string",
+          "default": "",
+          "markdownDescription": "**Optional** — your SAP CPQ tenant hostname (e.g. `mycompany-prod.cpq.cloud.sap`). Leave EMPTY to call SAP anonymously. If set, sent as analytics hints; does NOT affect what data the API returns."
+        },
+        "sapCpqKnowledge.tenantId": {
+          "type": "string",
+          "default": "",
+          "markdownDescription": "**Optional** — your numeric SAP CPQ tenant ID. Same caveat as `tenantHost`. Leave EMPTY for anonymous calls."
+        }
+      }
+    }
+  },
+  "scripts": {
+    "compile": "tsc -p ./",
+    "watch": "tsc -watch -p ./",
+    "vscode:prepublish": "npm run compile"
+  },
+  "devDependencies": {
+    "@types/node": "^20.14.0",
+    "@types/vscode": "^1.95.0",
+    "typescript": "^5.4.0"
+  }
+}

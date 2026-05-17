@@ -1,0 +1,10 @@
+.vscode/**
+.vscode-test/**
+src/**
+.gitignore
+.yarnrc
+tsconfig.json
+test_client.js
+**/*.map
+**/*.ts
+node_modules/**
